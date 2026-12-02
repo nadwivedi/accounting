@@ -429,6 +429,9 @@ const streamPartyLedgerPdf = async (output, { user, party, entries, openingBalan
 
   const closingBalance = running;
 
+  // Newest entries first (same as the party ledger page); balance brought forward ends up at the bottom.
+  rows.reverse();
+
   let qrBuffer = null;
   if (profile.upiId && closingBalance > 0.005) {
     const params = new URLSearchParams({
