@@ -189,22 +189,60 @@ const formatItemQuantity = (item) => {
   return item.unit && !isHours ? `${qtyText} ${item.unit}` : qtyText;
 };
 
-function LedgerItemsList({ items }) {
+function LedgerItemsList({ items, billAmount }) {
   if (!Array.isArray(items) || items.length === 0) return null;
 
+  const itemsTotal = items.reduce((sum, item) => sum + Number(item.total || 0), 0);
+  const hasBillAmount = billAmount !== undefined && billAmount !== null;
+  const adjustment = hasBillAmount ? Number(billAmount || 0) - itemsTotal : 0;
+  const showAdjustment = Math.abs(adjustment) >= 0.01;
+
   return (
-    <div className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white">
-      {items.map((item, index) => (
-        <div key={item.id || index} className="flex items-start justify-between gap-3 px-2.5 py-1.5">
-          <div className="min-w-0">
-            <p className="truncate text-xs font-semibold text-slate-800">{item.productName}</p>
-            <p className="text-[11px] text-slate-500">
-              {formatItemQuantity(item)} × {formatCurrency(item.unitPrice)}
-            </p>
-          </div>
-          <p className="shrink-0 text-xs font-bold text-slate-900">{formatCurrency(item.total)}</p>
-        </div>
-      ))}
+    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+      <table className="w-full text-[11px]">
+        <thead className="bg-slate-100 text-slate-500">
+          <tr>
+            <th className="px-2 py-1 text-left font-semibold">#</th>
+            <th className="px-2 py-1 text-left font-semibold">Item</th>
+            <th className="px-2 py-1 text-right font-semibold">Qty</th>
+            <th className="px-2 py-1 text-right font-semibold">Rate</th>
+            <th className="px-2 py-1 text-right font-semibold">Amount</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100">
+          {items.map((item, index) => (
+            <tr key={item.id || index}>
+              <td className="px-2 py-1 align-top text-slate-400">{index + 1}</td>
+              <td className="px-2 py-1 align-top font-semibold text-slate-800">{item.productName}</td>
+              <td className="whitespace-nowrap px-2 py-1 text-right align-top text-slate-700">{formatItemQuantity(item)}</td>
+              <td className="whitespace-nowrap px-2 py-1 text-right align-top text-slate-700">{formatCurrency(item.unitPrice)}</td>
+              <td className="whitespace-nowrap px-2 py-1 text-right align-top font-semibold text-slate-900">{formatCurrency(item.total)}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot className="border-t border-slate-200 bg-slate-50">
+          {showAdjustment ? (
+            <>
+              <tr>
+                <td colSpan={4} className="px-2 py-1 text-right text-slate-500">Items Total ({items.length})</td>
+                <td className="whitespace-nowrap px-2 py-1 text-right text-slate-700">{formatCurrency(itemsTotal)}</td>
+              </tr>
+              <tr>
+                <td colSpan={4} className="px-2 py-1 text-right text-slate-500">{adjustment > 0 ? 'Tax / Charges' : 'Discount'}</td>
+                <td className="whitespace-nowrap px-2 py-1 text-right text-slate-700">{adjustment > 0 ? '+' : '-'}{formatCurrency(Math.abs(adjustment))}</td>
+              </tr>
+            </>
+          ) : null}
+          <tr>
+            <td colSpan={4} className="px-2 py-1.5 text-right font-bold text-slate-700">
+              {showAdjustment ? 'Bill Total' : `Total (${items.length} item${items.length > 1 ? 's' : ''})`}
+            </td>
+            <td className="whitespace-nowrap px-2 py-1.5 text-right font-bold text-slate-900">
+              {formatCurrency(hasBillAmount ? billAmount : itemsTotal)}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
     </div>
   );
 }
@@ -411,6 +449,9 @@ export default function PartyDetail() {
   const [voucherDetail, setVoucherDetail] = useState(null);
   const [voucherLoading, setVoucherLoading] = useState(false);
   const [voucherError, setVoucherError] = useState('');
+  const [appliedRange, setAppliedRange] = useState({ fromDate: '', toDate: '' });
+  const [pdfMenuOpen, setPdfMenuOpen] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState('');
 
   const navigate = useNavigate();
 
@@ -451,6 +492,7 @@ export default function PartyDetail() {
       const matchedParty = (partyResponse.data || []).find((item) => String(item._id) === String(id)) || null;
       setParty(matchedParty);
       setLedger(ledgerResponse.data || []);
+      setAppliedRange({ fromDate: queryFromDate || '', toDate: queryToDate || '' });
       setError('');
     } catch (err) {
       setError(err.message || 'Error loading party details');
@@ -590,6 +632,140 @@ export default function PartyDetail() {
     setVoucherLoading(false);
   };
 
+  const getApiBaseUrl = () => {
+    const configuredBaseUrl = String(apiClient.defaults.baseURL || '/api').trim();
+    return new URL(configuredBaseUrl || '/api', window.location.origin).toString().replace(/\/+$/, '');
+  };
+
+  const getLedgerPdfQuery = () => {
+    const params = new URLSearchParams({ partyId: id });
+    if (appliedRange.fromDate) params.set('fromDate', appliedRange.fromDate);
+    if (appliedRange.toDate) params.set('toDate', appliedRange.toDate);
+    return params;
+  };
+
+  const getLedgerPeriodText = () => {
+    if (!appliedRange.fromDate && !appliedRange.toDate) return 'All transactions';
+    return `${appliedRange.fromDate ? formatDate(appliedRange.fromDate) : 'Beginning'} to ${appliedRange.toDate ? formatDate(appliedRange.toDate) : formatDate(new Date())}`;
+  };
+
+  // Public link the customer can open without logging in (valid for 90 days)
+  const getLedgerPdfShareUrl = async () => {
+    const response = await apiClient.get('/reports/party-ledger-share-link', {
+      params: Object.fromEntries(getLedgerPdfQuery())
+    });
+    if (!response?.path) throw new Error('Could not create the ledger link');
+    return `${getApiBaseUrl()}${response.path}`;
+  };
+
+  const getWhatsAppPhone = () => {
+    let cleanedMobile = String(party?.mobile || '').replace(/\D/g, '');
+    if (cleanedMobile.length === 10) cleanedMobile = `91${cleanedMobile}`;
+    return cleanedMobile;
+  };
+
+  const getClosingStatusText = () => {
+    const amount = Math.abs(closingBalance).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (closingBalance > 0) return `Balance due: Rs ${amount}`;
+    if (closingBalance < 0) return `Balance payable to you: Rs ${amount}`;
+    return 'Account fully settled';
+  };
+
+  const handleOpenLedgerPdf = (download = false) => {
+    setPdfMenuOpen(false);
+    const params = getLedgerPdfQuery();
+    if (download) params.set('download', '1');
+    window.open(`${getApiBaseUrl()}/reports/party-ledger-pdf?${params.toString()}`, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleSendPdfLinkOnWhatsApp = async () => {
+    setPdfMenuOpen(false);
+    if (!party?.mobile) {
+      alert('Party does not have a valid mobile number.');
+      return;
+    }
+    try {
+      setPdfBusy('link');
+      const url = await getLedgerPdfShareUrl();
+      const message = [
+        `Hello ${party.name},`,
+        '',
+        `Please find your ledger statement (${getLedgerPeriodText()}).`,
+        getClosingStatusText(),
+        '',
+        `View / Download PDF: ${url}`,
+        '',
+        'Thank you.'
+      ].join('\n');
+      window.location.href = `whatsapp://send?phone=${getWhatsAppPhone()}&text=${encodeURIComponent(message)}`;
+    } catch (err) {
+      alert(err?.message || 'Could not create the ledger PDF link');
+    } finally {
+      setPdfBusy('');
+    }
+  };
+
+  const handleCopyPdfLink = async () => {
+    setPdfMenuOpen(false);
+    try {
+      setPdfBusy('copy');
+      const url = await getLedgerPdfShareUrl();
+      try {
+        await navigator.clipboard.writeText(url);
+        alert('Ledger PDF link copied. Paste it anywhere to share.');
+      } catch {
+        window.prompt('Copy this ledger PDF link:', url);
+      }
+    } catch (err) {
+      alert(err?.message || 'Could not create the ledger PDF link');
+    } finally {
+      setPdfBusy('');
+    }
+  };
+
+  // Shares the PDF file itself (WhatsApp, Gmail, etc.) on phones that support it
+  const handleSharePdfFile = async () => {
+    setPdfMenuOpen(false);
+    try {
+      setPdfBusy('file');
+      const url = await getLedgerPdfShareUrl();
+      const fileName = `Ledger-${String(party?.name || 'party').replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
+
+      const response = await fetch(url);
+      if (!response.ok) throw new Error('Could not generate the ledger PDF');
+      const blob = await response.blob();
+      const file = new File([blob], fileName, { type: 'application/pdf' });
+
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({
+            files: [file],
+            title: `Ledger - ${party?.name || ''}`,
+            text: `Ledger statement (${getLedgerPeriodText()}). ${getClosingStatusText()}`
+          });
+        } catch (shareError) {
+          if (shareError?.name !== 'AbortError') throw shareError;
+        }
+        return;
+      }
+
+      // Device cannot share files: download it so it can be attached manually
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+      alert('This device cannot share files directly, so the PDF was downloaded. Attach it in WhatsApp, or use "Send PDF link on WhatsApp".');
+    } catch (err) {
+      alert(err?.message || 'Could not share the ledger PDF');
+    } finally {
+      setPdfBusy('');
+    }
+  };
+
   const handleShareOnWhatsApp = () => {
     if (!party || !party.mobile) {
       alert("Party does not have a valid mobile number.");
@@ -697,6 +873,49 @@ export default function PartyDetail() {
               </Link>
               {party?.name || 'Party Ledger'}
             </h1>
+            <div className="flex shrink-0 items-center gap-2">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setPdfMenuOpen((open) => !open)}
+                disabled={!party || Boolean(pdfBusy)}
+                className="flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:bg-rose-700 disabled:opacity-50"
+              >
+                <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 13h6M9 17h4" />
+                </svg>
+                <span className="hidden sm:inline">{pdfBusy ? 'Preparing...' : 'Ledger PDF'}</span>
+                <svg className="hidden h-4 w-4 sm:block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                </svg>
+              </button>
+              {pdfMenuOpen ? (
+                <>
+                  <div className="fixed inset-0 z-30" onClick={() => setPdfMenuOpen(false)} />
+                  <div className="absolute right-0 z-40 mt-2 w-64 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 text-sm shadow-xl">
+                    <p className="border-b border-slate-100 px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      {getLedgerPeriodText()}
+                    </p>
+                    <button type="button" onClick={() => handleOpenLedgerPdf(false)} className="block w-full px-4 py-2.5 text-left font-medium text-slate-700 hover:bg-slate-50">
+                      View PDF
+                    </button>
+                    <button type="button" onClick={() => handleOpenLedgerPdf(true)} className="block w-full px-4 py-2.5 text-left font-medium text-slate-700 hover:bg-slate-50">
+                      Download PDF
+                    </button>
+                    <button type="button" onClick={handleSendPdfLinkOnWhatsApp} disabled={!party?.mobile} className="block w-full px-4 py-2.5 text-left font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50">
+                      Send PDF link on WhatsApp
+                    </button>
+                    <button type="button" onClick={handleSharePdfFile} className="block w-full px-4 py-2.5 text-left font-medium text-slate-700 hover:bg-slate-50">
+                      Share PDF file (mobile)
+                    </button>
+                    <button type="button" onClick={handleCopyPdfLink} className="block w-full px-4 py-2.5 text-left font-medium text-slate-700 hover:bg-slate-50">
+                      Copy PDF link
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </div>
             <button
               onClick={handleShareOnWhatsApp}
               disabled={!party?.mobile}
@@ -707,6 +926,7 @@ export default function PartyDetail() {
               </svg>
               <span className="hidden sm:inline">Share Ledger</span>
             </button>
+            </div>
           </div>
           <p className="mb-4 text-xs text-gray-500 md:text-sm pl-10">
             {party?.type ? `Type: ${formatLabel(party.type)}` : 'Type: -'}
@@ -898,7 +1118,7 @@ export default function PartyDetail() {
                           <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Items</p>
                           {row.items?.length > 0 ? (
                             <div className="mt-1.5">
-                              <LedgerItemsList items={row.items} />
+                              <LedgerItemsList items={row.items} billAmount={row.amount} />
                             </div>
                           ) : null}
                           <div className="mt-1.5 space-y-1">
@@ -928,7 +1148,7 @@ export default function PartyDetail() {
                   <tr>
                     <th className="border-y-2 border-l-2 border-r border-black px-4 py-3 text-center font-semibold">Date / Ref No</th>
                     <th className="border-y-2 border-r border-black px-4 py-3 text-center font-semibold">Type</th>
-                    <th className="border-y-2 border-r border-black px-4 py-3 font-semibold">Items</th>
+                    <th className="min-w-[380px] border-y-2 border-r border-black px-4 py-3 font-semibold">Items</th>
                     <th className="border-y-2 border-r border-black px-4 py-3 text-center font-semibold">Amount</th>
                     <th className="border-y-2 border-r border-black px-4 py-3 text-center font-semibold">Money In</th>
                     <th className="border-y-2 border-r border-black px-4 py-3 text-center font-semibold">Money Out</th>
@@ -970,7 +1190,7 @@ export default function PartyDetail() {
                         <td className="border border-slate-300 px-4 py-3">
                           {detailRows.length > 0 || row.items?.length > 0 ? (
                             <div className="space-y-1">
-                              <LedgerItemsList items={row.items} />
+                              <LedgerItemsList items={row.items} billAmount={row.amount} />
                               {detailRows.map((detail, detailIndex) => (
                                 <p key={`${row.refId || index}-detail-${detailIndex}`} className="text-sm text-slate-700">
                                   {detail}

@@ -513,6 +513,302 @@ exports.getFYReport = async (req, res) => {
   }
 };
 
+const buildPartyLedger = async ({ userId, partyId, fromDate, toDate }) => {
+  const saleFilter = { userId };
+  const purchaseFilter = { userId };
+  const purchaseReturnFilter = { userId };
+  const saleReturnFilter = { userId };
+  const paymentFilter = { userId };
+  const receiptFilter = { userId };
+  const saleDiscountFilter = { userId };
+  const purchaseDiscountFilter = { userId };
+
+  if (partyId) {
+    saleFilter.party = partyId;
+    purchaseFilter.party = partyId;
+    purchaseReturnFilter.party = partyId;
+    saleReturnFilter.party = partyId;
+    paymentFilter.party = partyId;
+    receiptFilter.party = partyId;
+    saleDiscountFilter.party = partyId;
+    purchaseDiscountFilter.party = partyId;
+  }
+
+  withDateFilters(saleFilter, 'saleDate', fromDate, toDate);
+  withDateFilters(purchaseFilter, 'purchaseDate', fromDate, toDate);
+  withDateFilters(purchaseReturnFilter, 'voucherDate', fromDate, toDate);
+  withDateFilters(saleReturnFilter, 'voucherDate', fromDate, toDate);
+  withDateFilters(paymentFilter, 'paymentDate', fromDate, toDate);
+  withDateFilters(receiptFilter, 'receiptDate', fromDate, toDate);
+  withDateFilters(saleDiscountFilter, 'voucherDate', fromDate, toDate);
+  withDateFilters(purchaseDiscountFilter, 'voucherDate', fromDate, toDate);
+
+  const [sales, purchases, purchaseReturns, saleReturns, payments, receipts, saleDiscounts, purchaseDiscounts] = await Promise.all([
+    Sale.find(saleFilter).select('party customerName totalAmount paidAmount type saleDate invoiceNumber notes createdAt items').lean(),
+    Purchase.find(purchaseFilter).select('party totalAmount paidAmount type purchaseDate purchaseNumber supplierInvoice notes createdAt items').lean(),
+    PurchaseReturn.find(purchaseReturnFilter).select('party totalAmount voucherDate voucherNumber notes createdAt items').lean(),
+    SaleReturn.find(saleReturnFilter).select('party totalAmount amount voucherDate voucherNumber notes createdAt items').lean(),
+    Payment.find(paymentFilter).select('party amount paymentDate paymentNumber method notes refType refId createdAt').lean(),
+    Receipt.find(receiptFilter).select('party amount receiptDate receiptNumber method notes refType refId receiptSource createdAt').lean(),
+    SaleDiscount.find(saleDiscountFilter).select('party amount voucherDate voucherNumber notes createdAt').lean(),
+    PurchaseDiscount.find(purchaseDiscountFilter).select('party amount voucherDate voucherNumber notes createdAt').lean()
+  ]);
+
+  const partyNameMap = await getPartyNameMap(userId, [
+    ...sales.map((sale) => getRawPartyId(sale.party)),
+    ...purchases.map((purchase) => getRawPartyId(purchase.party)),
+    ...purchaseReturns.map((purchaseReturn) => getRawPartyId(purchaseReturn.party)),
+    ...saleReturns.map((saleReturn) => getRawPartyId(saleReturn.party)),
+    ...payments.map((payment) => getRawPartyId(payment.party)),
+    ...receipts.map((receipt) => getRawPartyId(receipt.party)),
+    ...saleDiscounts.map((saleDiscount) => getRawPartyId(saleDiscount.party)),
+    ...purchaseDiscounts.map((purchaseDiscount) => getRawPartyId(purchaseDiscount.party))
+  ]);
+
+  const resolvePartyName = (rawPartyId, fallback = 'Account') => {
+    if (!rawPartyId) return fallback === 'Walk-in' ? 'Walk-in' : '-';
+    return partyNameMap.get(String(rawPartyId)) || getPartyLabel(rawPartyId, fallback);
+  };
+
+  let partyOpeningBalance = 0;
+  if (partyId) {
+    const party = await Party.findOne({ _id: partyId, userId }).select('openingBalance').lean();
+    if (party && party.openingBalance) {
+      partyOpeningBalance = toNumber(party.openingBalance);
+    }
+  }
+
+  const entries = [];
+  if (partyOpeningBalance !== 0) {
+    const obDate = fromDate ? new Date(fromDate) : new Date(0);
+    entries.push({
+      date: obDate,
+      entryCreatedAt: obDate,
+      type: 'opening balance',
+      refId: 'opening-balance',
+      refNumber: '-',
+      partyId: partyId,
+      partyName: resolvePartyName(partyId),
+      amount: Math.abs(partyOpeningBalance),
+      impact: partyOpeningBalance,
+      inAmount: 0,
+      outAmount: 0,
+      quantity: 0,
+      itemSummary: 'Opening Balance',
+      method: '',
+      note: 'Initial Opening Balance'
+    });
+  }
+
+  sales.forEach((sale) => {
+    const salePartyId = getRawPartyId(sale.party);
+    const saleTotal = toNumber(sale.totalAmount);
+    const salePaid = toNumber(sale.paidAmount);
+    // balance = totalAmount - paidAmount
+    //   positive → amount still receivable
+    //   zero     → fully settled
+    //   negative → overpayment / advance (party is in credit)
+    const saleBalance = saleTotal - salePaid;
+
+    // inAmount = cash received WITH this sale entry (always = paidAmount)
+    const saleInAmount = salePaid;
+
+    // impact on running balance = balance (totalAmount - paidAmount)
+    //   cash (fully paid)  → 0 or negative (advance)
+    //   partial            → positive (some still due)
+    //   credit             → full totalAmount (all still due)
+    const saleImpact = saleBalance;
+
+    entries.push({
+      date: sale.saleDate,
+      entryCreatedAt: sale.createdAt || sale.saleDate,
+      type: sale.type ? `sale_${sale.type}` : 'sale',
+      refId: sale._id,
+      refNumber: String(sale.invoiceNumber || '-').trim() || '-',
+      partyId: salePartyId || null,
+      partyName: sale.customerName || resolvePartyName(salePartyId, salePartyId ? 'Account' : 'Walk-in'),
+      amount: saleTotal,
+      paidAmount: salePaid,
+      balance: saleBalance,       // NEW: shown in ledger / daybook
+      impact: saleImpact,
+      inAmount: saleInAmount,
+      outAmount: 0,
+      quantity: getTotalQuantity(sale.items),
+      itemSummary: getItemSummary(sale.items),
+      items: getDetailedItems(sale.items),
+      method: '',
+      note: sale.notes || ''
+    });
+  });
+
+  receipts.forEach((receipt) => {
+    const receiptPartyId = getRawPartyId(receipt.party);
+    entries.push({
+      date: receipt.receiptDate,
+      entryCreatedAt: receipt.createdAt || receipt.receiptDate,
+      type: 'receipt',
+      refId: receipt._id,
+      refNumber: formatPrefixedNumber('Rec', receipt.receiptNumber),
+      partyId: receiptPartyId || null,
+      partyName: resolvePartyName(receiptPartyId),
+      amount: toNumber(receipt.amount),
+      impact: -toNumber(receipt.amount),
+      quantity: 0,
+      itemSummary: '',
+      method: receipt.method || '',
+      note: receipt.notes || ''
+    });
+  });
+
+  purchases.forEach((purchase) => {
+    const purchasePartyId = getRawPartyId(purchase.party);
+    const purchaseTotal = toNumber(purchase.totalAmount);
+    const purchasePaid = toNumber(purchase.paidAmount);
+
+    const purchaseOutAmount = purchasePaid;
+    const purchaseImpact = -(purchaseTotal - purchasePaid);
+
+    entries.push({
+      date: purchase.purchaseDate,
+      entryCreatedAt: purchase.createdAt || purchase.purchaseDate,
+      type: purchase.type ? `purchase_${purchase.type}` : 'purchase',
+      refId: purchase._id,
+      refNumber: formatPrefixedNumber('Pur', purchase.purchaseNumber),
+      partyId: purchasePartyId || null,
+      partyName: resolvePartyName(purchasePartyId),
+      amount: purchaseTotal,
+      paidAmount: purchasePaid,
+      balance: purchaseTotal - purchasePaid,
+      impact: purchaseImpact,
+      inAmount: 0,
+      outAmount: purchaseOutAmount,
+      quantity: getTotalQuantity(purchase.items),
+      itemSummary: getItemSummary(purchase.items),
+      items: getDetailedItems(purchase.items),
+      method: '',
+      note: purchase.notes || ''
+    });
+  });
+
+  purchaseReturns.forEach((purchaseReturn) => {
+    const purchaseReturnPartyId = getRawPartyId(purchaseReturn.party);
+    entries.push({
+      date: purchaseReturn.voucherDate,
+      entryCreatedAt: purchaseReturn.createdAt || purchaseReturn.voucherDate,
+      type: 'purchase return',
+      refId: purchaseReturn._id,
+      refNumber: purchaseReturn.voucherNumber,
+      partyId: purchaseReturnPartyId || null,
+      partyName: resolvePartyName(purchaseReturnPartyId),
+      amount: toNumber(purchaseReturn.totalAmount),
+      impact: toNumber(purchaseReturn.totalAmount),
+      quantity: getTotalQuantity(purchaseReturn.items),
+      itemSummary: getItemSummary(purchaseReturn.items),
+      items: getDetailedItems(purchaseReturn.items),
+      method: '',
+      note: purchaseReturn.notes || ''
+    });
+  });
+
+  saleReturns.forEach((saleReturn) => {
+    const saleReturnPartyId = getRawPartyId(saleReturn.party);
+    entries.push({
+      date: saleReturn.voucherDate,
+      entryCreatedAt: saleReturn.createdAt || saleReturn.voucherDate,
+      type: 'sale return',
+      refId: saleReturn._id,
+      refNumber: saleReturn.voucherNumber,
+      partyId: saleReturnPartyId || null,
+      partyName: resolvePartyName(saleReturnPartyId),
+      amount: toNumber(saleReturn.totalAmount || saleReturn.amount),
+      impact: -toNumber(saleReturn.totalAmount || saleReturn.amount),
+      quantity: getTotalQuantity(saleReturn.items),
+      itemSummary: getItemSummary(saleReturn.items),
+      items: getDetailedItems(saleReturn.items),
+      method: '',
+      note: saleReturn.notes || ''
+    });
+  });
+
+  payments.forEach((payment) => {
+    const paymentPartyId = getRawPartyId(payment.party);
+    entries.push({
+      date: payment.paymentDate,
+      entryCreatedAt: payment.createdAt || payment.paymentDate,
+      type: 'payment',
+      refId: payment._id,
+      refNumber: formatPrefixedNumber('Pay', payment.paymentNumber),
+      partyId: paymentPartyId || null,
+      partyName: resolvePartyName(paymentPartyId),
+      amount: toNumber(payment.amount),
+      impact: toNumber(payment.amount),
+      quantity: 0,
+      itemSummary: '',
+      method: payment.method || '',
+      note: payment.notes || ''
+    });
+  });
+
+  saleDiscounts.forEach((saleDiscount) => {
+    const saleDiscountPartyId = getRawPartyId(saleDiscount.party);
+    entries.push({
+      date: saleDiscount.voucherDate,
+      entryCreatedAt: saleDiscount.createdAt || saleDiscount.voucherDate,
+      type: 'sale discount',
+      refId: saleDiscount._id,
+      refNumber: String(saleDiscount.voucherNumber || '-').trim() || '-',
+      partyId: saleDiscountPartyId || null,
+      partyName: resolvePartyName(saleDiscountPartyId),
+      amount: toNumber(saleDiscount.amount),
+      impact: -toNumber(saleDiscount.amount),
+      quantity: 0,
+      itemSummary: 'Discount After Sale',
+      method: '',
+      note: saleDiscount.notes || ''
+    });
+  });
+
+  purchaseDiscounts.forEach((purchaseDiscount) => {
+    const purchaseDiscountPartyId = getRawPartyId(purchaseDiscount.party);
+    entries.push({
+      date: purchaseDiscount.voucherDate,
+      entryCreatedAt: purchaseDiscount.createdAt || purchaseDiscount.voucherDate,
+      type: 'purchase discount',
+      refId: purchaseDiscount._id,
+      refNumber: String(purchaseDiscount.voucherNumber || '-').trim() || '-',
+      partyId: purchaseDiscountPartyId || null,
+      partyName: resolvePartyName(purchaseDiscountPartyId),
+      amount: toNumber(purchaseDiscount.amount),
+      impact: toNumber(purchaseDiscount.amount),
+      quantity: 0,
+      itemSummary: 'Discount After Purchase',
+      method: '',
+      note: purchaseDiscount.notes || ''
+    });
+  });
+
+  entries.sort((a, b) => {
+    const aDate = new Date(a.date).getTime() || 0;
+    const bDate = new Date(b.date).getTime() || 0;
+    if (aDate !== bDate) return aDate - bDate;
+
+    const aCreated = new Date(a.entryCreatedAt).getTime() || 0;
+    const bCreated = new Date(b.entryCreatedAt).getTime() || 0;
+    return aCreated - bCreated;
+  });
+
+  let runningBalance = 0;
+  const ledger = entries.map((entry) => {
+    runningBalance += entry.impact;
+    return {
+      ...entry,
+      runningBalance
+    };
+  });
+
+  return ledger;
+};
+
 exports.getPartyLedger = async (req, res) => {
   try {
     const userId = req.userId;
@@ -525,297 +821,7 @@ exports.getPartyLedger = async (req, res) => {
       });
     }
 
-    const saleFilter = { userId };
-    const purchaseFilter = { userId };
-    const purchaseReturnFilter = { userId };
-    const saleReturnFilter = { userId };
-    const paymentFilter = { userId };
-    const receiptFilter = { userId };
-    const saleDiscountFilter = { userId };
-    const purchaseDiscountFilter = { userId };
-
-    if (partyId) {
-      saleFilter.party = partyId;
-      purchaseFilter.party = partyId;
-      purchaseReturnFilter.party = partyId;
-      saleReturnFilter.party = partyId;
-      paymentFilter.party = partyId;
-      receiptFilter.party = partyId;
-      saleDiscountFilter.party = partyId;
-      purchaseDiscountFilter.party = partyId;
-    }
-
-    withDateFilters(saleFilter, 'saleDate', fromDate, toDate);
-    withDateFilters(purchaseFilter, 'purchaseDate', fromDate, toDate);
-    withDateFilters(purchaseReturnFilter, 'voucherDate', fromDate, toDate);
-    withDateFilters(saleReturnFilter, 'voucherDate', fromDate, toDate);
-    withDateFilters(paymentFilter, 'paymentDate', fromDate, toDate);
-    withDateFilters(receiptFilter, 'receiptDate', fromDate, toDate);
-    withDateFilters(saleDiscountFilter, 'voucherDate', fromDate, toDate);
-    withDateFilters(purchaseDiscountFilter, 'voucherDate', fromDate, toDate);
-
-    const [sales, purchases, purchaseReturns, saleReturns, payments, receipts, saleDiscounts, purchaseDiscounts] = await Promise.all([
-      Sale.find(saleFilter).select('party customerName totalAmount paidAmount type saleDate invoiceNumber notes createdAt items').lean(),
-      Purchase.find(purchaseFilter).select('party totalAmount paidAmount type purchaseDate purchaseNumber supplierInvoice notes createdAt items').lean(),
-      PurchaseReturn.find(purchaseReturnFilter).select('party totalAmount voucherDate voucherNumber notes createdAt items').lean(),
-      SaleReturn.find(saleReturnFilter).select('party totalAmount amount voucherDate voucherNumber notes createdAt items').lean(),
-      Payment.find(paymentFilter).select('party amount paymentDate paymentNumber method notes refType refId createdAt').lean(),
-      Receipt.find(receiptFilter).select('party amount receiptDate receiptNumber method notes refType refId receiptSource createdAt').lean(),
-      SaleDiscount.find(saleDiscountFilter).select('party amount voucherDate voucherNumber notes createdAt').lean(),
-      PurchaseDiscount.find(purchaseDiscountFilter).select('party amount voucherDate voucherNumber notes createdAt').lean()
-    ]);
-
-    const partyNameMap = await getPartyNameMap(userId, [
-      ...sales.map((sale) => getRawPartyId(sale.party)),
-      ...purchases.map((purchase) => getRawPartyId(purchase.party)),
-      ...purchaseReturns.map((purchaseReturn) => getRawPartyId(purchaseReturn.party)),
-      ...saleReturns.map((saleReturn) => getRawPartyId(saleReturn.party)),
-      ...payments.map((payment) => getRawPartyId(payment.party)),
-      ...receipts.map((receipt) => getRawPartyId(receipt.party)),
-      ...saleDiscounts.map((saleDiscount) => getRawPartyId(saleDiscount.party)),
-      ...purchaseDiscounts.map((purchaseDiscount) => getRawPartyId(purchaseDiscount.party))
-    ]);
-
-    const resolvePartyName = (rawPartyId, fallback = 'Account') => {
-      if (!rawPartyId) return fallback === 'Walk-in' ? 'Walk-in' : '-';
-      return partyNameMap.get(String(rawPartyId)) || getPartyLabel(rawPartyId, fallback);
-    };
-
-    let partyOpeningBalance = 0;
-    if (partyId) {
-      const party = await Party.findOne({ _id: partyId, userId }).select('openingBalance').lean();
-      if (party && party.openingBalance) {
-        partyOpeningBalance = toNumber(party.openingBalance);
-      }
-    }
-
-    const entries = [];
-    if (partyOpeningBalance !== 0) {
-      const obDate = fromDate ? new Date(fromDate) : new Date(0);
-      entries.push({
-        date: obDate,
-        entryCreatedAt: obDate,
-        type: 'opening balance',
-        refId: 'opening-balance',
-        refNumber: '-',
-        partyId: partyId,
-        partyName: resolvePartyName(partyId),
-        amount: Math.abs(partyOpeningBalance),
-        impact: partyOpeningBalance,
-        inAmount: 0,
-        outAmount: 0,
-        quantity: 0,
-        itemSummary: 'Opening Balance',
-        method: '',
-        note: 'Initial Opening Balance'
-      });
-    }
-
-    sales.forEach((sale) => {
-      const salePartyId = getRawPartyId(sale.party);
-      const saleTotal = toNumber(sale.totalAmount);
-      const salePaid = toNumber(sale.paidAmount);
-      // balance = totalAmount - paidAmount
-      //   positive → amount still receivable
-      //   zero     → fully settled
-      //   negative → overpayment / advance (party is in credit)
-      const saleBalance = saleTotal - salePaid;
-
-      // inAmount = cash received WITH this sale entry (always = paidAmount)
-      const saleInAmount = salePaid;
-
-      // impact on running balance = balance (totalAmount - paidAmount)
-      //   cash (fully paid)  → 0 or negative (advance)
-      //   partial            → positive (some still due)
-      //   credit             → full totalAmount (all still due)
-      const saleImpact = saleBalance;
-
-      entries.push({
-        date: sale.saleDate,
-        entryCreatedAt: sale.createdAt || sale.saleDate,
-        type: sale.type ? `sale_${sale.type}` : 'sale',
-        refId: sale._id,
-        refNumber: String(sale.invoiceNumber || '-').trim() || '-',
-        partyId: salePartyId || null,
-        partyName: sale.customerName || resolvePartyName(salePartyId, salePartyId ? 'Account' : 'Walk-in'),
-        amount: saleTotal,
-        paidAmount: salePaid,
-        balance: saleBalance,       // NEW: shown in ledger / daybook
-        impact: saleImpact,
-        inAmount: saleInAmount,
-        outAmount: 0,
-        quantity: getTotalQuantity(sale.items),
-        itemSummary: getItemSummary(sale.items),
-        items: getDetailedItems(sale.items),
-        method: '',
-        note: sale.notes || ''
-      });
-    });
-
-    receipts.forEach((receipt) => {
-      const receiptPartyId = getRawPartyId(receipt.party);
-      entries.push({
-        date: receipt.receiptDate,
-        entryCreatedAt: receipt.createdAt || receipt.receiptDate,
-        type: 'receipt',
-        refId: receipt._id,
-        refNumber: formatPrefixedNumber('Rec', receipt.receiptNumber),
-        partyId: receiptPartyId || null,
-        partyName: resolvePartyName(receiptPartyId),
-        amount: toNumber(receipt.amount),
-        impact: -toNumber(receipt.amount),
-        quantity: 0,
-        itemSummary: '',
-        method: receipt.method || '',
-        note: receipt.notes || ''
-      });
-    });
-
-    purchases.forEach((purchase) => {
-      const purchasePartyId = getRawPartyId(purchase.party);
-      const purchaseTotal = toNumber(purchase.totalAmount);
-      const purchasePaid = toNumber(purchase.paidAmount);
-
-      const purchaseOutAmount = purchasePaid;
-      const purchaseImpact = -(purchaseTotal - purchasePaid);
-
-      entries.push({
-        date: purchase.purchaseDate,
-        entryCreatedAt: purchase.createdAt || purchase.purchaseDate,
-        type: purchase.type ? `purchase_${purchase.type}` : 'purchase',
-        refId: purchase._id,
-        refNumber: formatPrefixedNumber('Pur', purchase.purchaseNumber),
-        partyId: purchasePartyId || null,
-        partyName: resolvePartyName(purchasePartyId),
-        amount: purchaseTotal,
-        paidAmount: purchasePaid,
-        balance: purchaseTotal - purchasePaid,
-        impact: purchaseImpact,
-        inAmount: 0,
-        outAmount: purchaseOutAmount,
-        quantity: getTotalQuantity(purchase.items),
-        itemSummary: getItemSummary(purchase.items),
-        items: getDetailedItems(purchase.items),
-        method: '',
-        note: purchase.notes || ''
-      });
-    });
-
-    purchaseReturns.forEach((purchaseReturn) => {
-      const purchaseReturnPartyId = getRawPartyId(purchaseReturn.party);
-      entries.push({
-        date: purchaseReturn.voucherDate,
-        entryCreatedAt: purchaseReturn.createdAt || purchaseReturn.voucherDate,
-        type: 'purchase return',
-        refId: purchaseReturn._id,
-        refNumber: purchaseReturn.voucherNumber,
-        partyId: purchaseReturnPartyId || null,
-        partyName: resolvePartyName(purchaseReturnPartyId),
-        amount: toNumber(purchaseReturn.totalAmount),
-        impact: toNumber(purchaseReturn.totalAmount),
-        quantity: getTotalQuantity(purchaseReturn.items),
-        itemSummary: getItemSummary(purchaseReturn.items),
-        items: getDetailedItems(purchaseReturn.items),
-        method: '',
-        note: purchaseReturn.notes || ''
-      });
-    });
-
-    saleReturns.forEach((saleReturn) => {
-      const saleReturnPartyId = getRawPartyId(saleReturn.party);
-      entries.push({
-        date: saleReturn.voucherDate,
-        entryCreatedAt: saleReturn.createdAt || saleReturn.voucherDate,
-        type: 'sale return',
-        refId: saleReturn._id,
-        refNumber: saleReturn.voucherNumber,
-        partyId: saleReturnPartyId || null,
-        partyName: resolvePartyName(saleReturnPartyId),
-        amount: toNumber(saleReturn.totalAmount || saleReturn.amount),
-        impact: -toNumber(saleReturn.totalAmount || saleReturn.amount),
-        quantity: getTotalQuantity(saleReturn.items),
-        itemSummary: getItemSummary(saleReturn.items),
-        items: getDetailedItems(saleReturn.items),
-        method: '',
-        note: saleReturn.notes || ''
-      });
-    });
-
-    payments.forEach((payment) => {
-      const paymentPartyId = getRawPartyId(payment.party);
-      entries.push({
-        date: payment.paymentDate,
-        entryCreatedAt: payment.createdAt || payment.paymentDate,
-        type: 'payment',
-        refId: payment._id,
-        refNumber: formatPrefixedNumber('Pay', payment.paymentNumber),
-        partyId: paymentPartyId || null,
-        partyName: resolvePartyName(paymentPartyId),
-        amount: toNumber(payment.amount),
-        impact: toNumber(payment.amount),
-        quantity: 0,
-        itemSummary: '',
-        method: payment.method || '',
-        note: payment.notes || ''
-      });
-    });
-
-    saleDiscounts.forEach((saleDiscount) => {
-      const saleDiscountPartyId = getRawPartyId(saleDiscount.party);
-      entries.push({
-        date: saleDiscount.voucherDate,
-        entryCreatedAt: saleDiscount.createdAt || saleDiscount.voucherDate,
-        type: 'sale discount',
-        refId: saleDiscount._id,
-        refNumber: String(saleDiscount.voucherNumber || '-').trim() || '-',
-        partyId: saleDiscountPartyId || null,
-        partyName: resolvePartyName(saleDiscountPartyId),
-        amount: toNumber(saleDiscount.amount),
-        impact: -toNumber(saleDiscount.amount),
-        quantity: 0,
-        itemSummary: 'Discount After Sale',
-        method: '',
-        note: saleDiscount.notes || ''
-      });
-    });
-
-    purchaseDiscounts.forEach((purchaseDiscount) => {
-      const purchaseDiscountPartyId = getRawPartyId(purchaseDiscount.party);
-      entries.push({
-        date: purchaseDiscount.voucherDate,
-        entryCreatedAt: purchaseDiscount.createdAt || purchaseDiscount.voucherDate,
-        type: 'purchase discount',
-        refId: purchaseDiscount._id,
-        refNumber: String(purchaseDiscount.voucherNumber || '-').trim() || '-',
-        partyId: purchaseDiscountPartyId || null,
-        partyName: resolvePartyName(purchaseDiscountPartyId),
-        amount: toNumber(purchaseDiscount.amount),
-        impact: toNumber(purchaseDiscount.amount),
-        quantity: 0,
-        itemSummary: 'Discount After Purchase',
-        method: '',
-        note: purchaseDiscount.notes || ''
-      });
-    });
-
-    entries.sort((a, b) => {
-      const aDate = new Date(a.date).getTime() || 0;
-      const bDate = new Date(b.date).getTime() || 0;
-      if (aDate !== bDate) return aDate - bDate;
-
-      const aCreated = new Date(a.entryCreatedAt).getTime() || 0;
-      const bCreated = new Date(b.entryCreatedAt).getTime() || 0;
-      return aCreated - bCreated;
-    });
-
-    let runningBalance = 0;
-    const ledger = entries.map((entry) => {
-      runningBalance += entry.impact;
-      return {
-        ...entry,
-        runningBalance
-      };
-    });
+    const ledger = await buildPartyLedger({ userId, partyId, fromDate, toDate });
 
     res.status(200).json({
       success: true,
@@ -1881,3 +1887,6 @@ exports.getStockLedger = async (req, res) => {
     });
   }
 };
+
+
+exports.buildPartyLedger = buildPartyLedger;
