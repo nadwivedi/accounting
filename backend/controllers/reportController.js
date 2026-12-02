@@ -555,8 +555,8 @@ exports.getPartyLedger = async (req, res) => {
     withDateFilters(purchaseDiscountFilter, 'voucherDate', fromDate, toDate);
 
     const [sales, purchases, purchaseReturns, saleReturns, payments, receipts, saleDiscounts, purchaseDiscounts] = await Promise.all([
-      Sale.find(saleFilter).select('party customerName totalAmount paidAmount type saleDate invoiceNumber notes createdAt').lean(),
-      Purchase.find(purchaseFilter).select('party totalAmount paidAmount type purchaseDate purchaseNumber supplierInvoice notes createdAt').lean(),
+      Sale.find(saleFilter).select('party customerName totalAmount paidAmount type saleDate invoiceNumber notes createdAt items').lean(),
+      Purchase.find(purchaseFilter).select('party totalAmount paidAmount type purchaseDate purchaseNumber supplierInvoice notes createdAt items').lean(),
       PurchaseReturn.find(purchaseReturnFilter).select('party totalAmount voucherDate voucherNumber notes createdAt items').lean(),
       SaleReturn.find(saleReturnFilter).select('party totalAmount amount voucherDate voucherNumber notes createdAt items').lean(),
       Payment.find(paymentFilter).select('party amount paymentDate paymentNumber method notes refType refId createdAt').lean(),
@@ -646,6 +646,7 @@ exports.getPartyLedger = async (req, res) => {
         outAmount: 0,
         quantity: getTotalQuantity(sale.items),
         itemSummary: getItemSummary(sale.items),
+        items: getDetailedItems(sale.items),
         method: '',
         note: sale.notes || ''
       });
@@ -694,6 +695,7 @@ exports.getPartyLedger = async (req, res) => {
         outAmount: purchaseOutAmount,
         quantity: getTotalQuantity(purchase.items),
         itemSummary: getItemSummary(purchase.items),
+        items: getDetailedItems(purchase.items),
         method: '',
         note: purchase.notes || ''
       });
@@ -713,6 +715,7 @@ exports.getPartyLedger = async (req, res) => {
         impact: toNumber(purchaseReturn.totalAmount),
         quantity: getTotalQuantity(purchaseReturn.items),
         itemSummary: getItemSummary(purchaseReturn.items),
+        items: getDetailedItems(purchaseReturn.items),
         method: '',
         note: purchaseReturn.notes || ''
       });
@@ -732,6 +735,7 @@ exports.getPartyLedger = async (req, res) => {
         impact: -toNumber(saleReturn.totalAmount || saleReturn.amount),
         quantity: getTotalQuantity(saleReturn.items),
         itemSummary: getItemSummary(saleReturn.items),
+        items: getDetailedItems(saleReturn.items),
         method: '',
         note: saleReturn.notes || ''
       });

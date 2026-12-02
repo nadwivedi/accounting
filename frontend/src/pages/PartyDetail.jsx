@@ -164,7 +164,8 @@ const getBalanceHint = (value) => {
 const getLedgerDetails = (row) => {
   const details = [];
 
-  if (row.itemSummary) {
+  const hasItems = Array.isArray(row.items) && row.items.length > 0;
+  if (row.itemSummary && !hasItems) {
     details.push(row.itemSummary);
   }
 
@@ -180,6 +181,33 @@ const getLedgerDetails = (row) => {
 };
 
 const isLedgerDetailSupported = (row) => Boolean(row?.refId && row?.type);
+
+const formatItemQuantity = (item) => {
+  const qtyText = formatDetailedQuantity(item.quantity, item.unit);
+  const u = String(item.unit || '').trim().toLowerCase();
+  const isHours = u === 'hrs' || u === 'hour' || u === 'hours';
+  return item.unit && !isHours ? `${qtyText} ${item.unit}` : qtyText;
+};
+
+function LedgerItemsList({ items }) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+
+  return (
+    <div className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white">
+      {items.map((item, index) => (
+        <div key={item.id || index} className="flex items-start justify-between gap-3 px-2.5 py-1.5">
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold text-slate-800">{item.productName}</p>
+            <p className="text-[11px] text-slate-500">
+              {formatItemQuantity(item)} × {formatCurrency(item.unitPrice)}
+            </p>
+          </div>
+          <p className="shrink-0 text-xs font-bold text-slate-900">{formatCurrency(item.total)}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function VoucherDetailModal({ detail, loading, error, onClose }) {
   if (!detail && !loading && !error) return null;
@@ -598,13 +626,38 @@ export default function PartyDetail() {
        
        activeRecords.forEach(row => {
           const typeMeta = getTypeMeta(row.type);
-          const icon = Number(row.impact) > 0 ? '🔻' : '🟩'; 
+          const icon = Number(row.impact) > 0 ? '🔻' : '🟩';
           message += `${icon} *${formatDate(row.date)}* | ${typeMeta.label}\n`;
           if (row.refNumber && row.refNumber !== '-') {
              message += `   Ref: ${row.refNumber}\n`;
           }
-          message += `   Amount: ${formatCurrencyText(row.amount)}\n`;
-          message += `   Bal: ${formatCurrencyText(row.runningBalance)}\n\n`;
+
+          const items = Array.isArray(row.items) ? row.items : [];
+          if (items.length > 0) {
+             items.forEach((item, idx) => {
+                message += `   ${idx + 1}. ${item.productName}\n`;
+                message += `       ${formatItemQuantity(item)} × ${formatCurrencyText(item.unitPrice)} = ${formatCurrencyText(item.total)}\n`;
+             });
+             const itemsTotal = items.reduce((sum, item) => sum + Number(item.total || 0), 0);
+             if (Math.abs(itemsTotal - Number(row.amount || 0)) >= 0.01) {
+                message += `   Items Total: ${formatCurrencyText(itemsTotal)}\n`;
+             }
+          } else if (row.method) {
+             message += `   Mode: ${formatLabel(row.method)}\n`;
+          }
+
+          message += `   *Bill Amount: ${formatCurrencyText(row.amount)}*\n`;
+          if (row.paidAmount !== undefined && Number(row.paidAmount || 0) > 0) {
+             message += `   Paid: ${formatCurrencyText(row.paidAmount)}\n`;
+             if (Number(row.balance || 0) > 0.009) {
+                message += `   Due on this bill: ${formatCurrencyText(row.balance)}\n`;
+             }
+          }
+          if (row.note) {
+             message += `   Note: ${row.note}\n`;
+          }
+          const runBal = Number(row.runningBalance || 0);
+          message += `   Running Bal: ${formatCurrencyText(runBal)}${runBal < 0 ? ' (Advance)' : ''}\n\n`;
        });
        
        message += `-----------------------------------\n`;
@@ -840,9 +893,14 @@ export default function PartyDetail() {
 
                     <div className="mt-4 space-y-2">
                       {/* Qty field removed as requested */}
-                      {detailRows.length > 0 ? (
+                      {detailRows.length > 0 || row.items?.length > 0 ? (
                         <div className="rounded-xl bg-slate-100/80 px-3 py-2.5">
                           <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Items</p>
+                          {row.items?.length > 0 ? (
+                            <div className="mt-1.5">
+                              <LedgerItemsList items={row.items} />
+                            </div>
+                          ) : null}
                           <div className="mt-1.5 space-y-1">
                             {detailRows.map((detail, detailIndex) => (
                               <p key={`${row.refId || index}-detail-${detailIndex}`} className="text-xs text-slate-600">
@@ -910,8 +968,9 @@ export default function PartyDetail() {
                           </span>
                         </td>
                         <td className="border border-slate-300 px-4 py-3">
-                          {detailRows.length > 0 ? (
+                          {detailRows.length > 0 || row.items?.length > 0 ? (
                             <div className="space-y-1">
+                              <LedgerItemsList items={row.items} />
                               {detailRows.map((detail, detailIndex) => (
                                 <p key={`${row.refId || index}-detail-${detailIndex}`} className="text-sm text-slate-700">
                                   {detail}
